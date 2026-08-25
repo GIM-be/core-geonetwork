@@ -77,9 +77,11 @@ public class HttpServiceRequest extends ServiceRequest {
             //--- maybe we can use the <meta> tag instead of these lines
 
             if (!cache) {
-                httpRes.addHeader("Pragma", "no-cache");
-                httpRes.addHeader("Cache-Control", "no-cache");
-                httpRes.addHeader("Expires", "-1");
+                // Replace values set earlier in the filter chain. Appending an
+                // Expires value produces a duplicate upstream header in nginx.
+                httpRes.setHeader("Pragma", "no-cache");
+                httpRes.setHeader("Cache-Control", "no-cache");
+                httpRes.setHeader("Expires", "-1");
             }
         }
     }
@@ -97,4 +99,3 @@ public class HttpServiceRequest extends ServiceRequest {
 }
 
 //=============================================================================
-
