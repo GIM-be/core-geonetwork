@@ -42,6 +42,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.servlet.ModelAndView;
 import org.springframework.web.servlet.view.RedirectView;
 
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 import javax.servlet.http.HttpServletRequest;
@@ -217,11 +219,14 @@ public class LocaleRedirects {
             referer.contains("accessDenied") || referer.contains("service-not-allowed")) {
             referer = "UNKNOWN";
         }
-        return redirectURL(createServiceUrl(request, "service-not-allowed?referer=" + referer, lang, node));
+        return redirectURL(createServiceUrl(request, "service-not-allowed?referer="
+            + URLEncoder.encode(referer, StandardCharsets.UTF_8), lang, node));
     }
 
     private ModelAndView redirectURL(final String url) {
         RedirectView rv = new RedirectView(url);
+        // This is a constructed URL, not a URI template with model variables.
+        rv.setExpandUriTemplateVariables(false);
         rv.setStatusCode(HttpStatus.FOUND);
         return new ModelAndView(rv);
     }
@@ -237,9 +242,9 @@ public class LocaleRedirects {
                     if (headers.length() > 0) {
                         headers.append('&');
                     }
-                    headers.append(paramName);
+                    headers.append(URLEncoder.encode(paramName, StandardCharsets.UTF_8));
                     if (!value.isEmpty()) {
-                        headers.append('=').append(value);
+                        headers.append('=').append(URLEncoder.encode(value, StandardCharsets.UTF_8));
                     }
                 }
             }
