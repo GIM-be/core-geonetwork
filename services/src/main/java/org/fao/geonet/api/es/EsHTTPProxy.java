@@ -79,16 +79,17 @@ import org.springframework.web.bind.annotation.*;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
-import javax.servlet.http.HttpSession;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.*;
-import java.util.zip.DeflaterInputStream;
+import java.util.zip.InflaterInputStream;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -303,8 +304,6 @@ public class EsHTTPProxy {
         @RequestParam(name = "relatedType", defaultValue = "")
         RelatedItemType[] relatedTypes,
         @Parameter(hidden = true)
-        HttpSession httpSession,
-        @Parameter(hidden = true)
         HttpServletRequest request,
         @Parameter(hidden = true)
         HttpServletResponse response,
@@ -315,7 +314,7 @@ public class EsHTTPProxy {
             }))
         String body) throws Exception {
         ServiceContext context = ApiUtils.createServiceContext(request);
-        call(context, httpSession, request, response, SEARCH_ENDPOINT, body, bucket, relatedTypes);
+        call(context, request, response, SEARCH_ENDPOINT, body, bucket, relatedTypes);
     }
 
 
@@ -343,8 +342,6 @@ public class EsHTTPProxy {
         @RequestParam(name = "relatedType", defaultValue = "")
         RelatedItemType[] relatedTypes,
         @Parameter(hidden = true)
-        HttpSession httpSession,
-        @Parameter(hidden = true)
         HttpServletRequest request,
         @Parameter(hidden = true)
         HttpServletResponse response,
@@ -355,7 +352,7 @@ public class EsHTTPProxy {
             }))
         String body) throws Exception {
         ServiceContext context = ApiUtils.createServiceContext(request);
-        call(context, httpSession, request, response, MULTISEARCH_ENDPOINT, body, bucket, relatedTypes);
+        call(context, request, response, MULTISEARCH_ENDPOINT, body, bucket, relatedTypes);
     }
 
 
@@ -384,8 +381,6 @@ public class EsHTTPProxy {
         @Parameter(description = "'_search' for search service.")
         @PathVariable String endPoint,
         @Parameter(hidden = true)
-        HttpSession httpSession,
-        @Parameter(hidden = true)
         HttpServletRequest request,
         @Parameter(hidden = true)
         HttpServletResponse response,
@@ -397,10 +392,10 @@ public class EsHTTPProxy {
         String body) throws Exception {
 
         ServiceContext context = ApiUtils.createServiceContext(request);
-        call(context, httpSession, request, response, endPoint, body, bucket, null);
+        call(context, request, response, endPoint, body, bucket, null);
     }
 
-    private void call(ServiceContext context, HttpSession httpSession, HttpServletRequest request,
+    private void call(ServiceContext context, HttpServletRequest request,
                       HttpServletResponse response,
                       String endPoint, String body,
                       String selectionBucket,
@@ -412,10 +407,10 @@ public class EsHTTPProxy {
             UserSession session = context.getUserSession();
             ObjectMapper objectMapper = new ObjectMapper();
             String requestBody = buildSearchRequestBody(context, session, objectMapper, body, endPoint, selectionBucket);
-            handleRequest(context, httpSession, request, response, url, endPoint,
+            handleRequest(context, request, response, url, endPoint,
                 requestBody, true, selectionBucket, relatedTypes);
         } else {
-            handleRequest(context, httpSession, request, response, url, endPoint,
+            handleRequest(context, request, response, url, endPoint,
                 body, true, selectionBucket, relatedTypes);
         }
     }
@@ -507,7 +502,6 @@ public class EsHTTPProxy {
     }
 
     private void handleRequest(ServiceContext context,
-                               HttpSession httpSession,
                                HttpServletRequest request,
                                HttpServletResponse response,
                                String sUrl,
@@ -516,6 +510,11 @@ public class EsHTTPProxy {
                                boolean addPermissions,
                                String selectionBucket,
                                RelatedItemType[] relatedTypes) throws Exception {
+        Map<String, List<String>> originalHeaders = new LinkedHashMap<>();
+        for (String name : response.getHeaderNames()) {
+            originalHeaders.put(name, new ArrayList<>(response.getHeaders(name)));
+        }
+        Path responseFile = null;
         try {
             URL url = new URL(sUrl);
 
@@ -536,7 +535,9 @@ public class EsHTTPProxy {
                 }
 
                 connectionWithFinalHost.setDoOutput(true);
-                connectionWithFinalHost.getOutputStream().write(requestBody.getBytes(Constants.ENCODING));
+                try (OutputStream requestStream = connectionWithFinalHost.getOutputStream()) {
+                    requestStream.write(requestBody.getBytes(Constants.ENCODING));
+                }
 
                 // connect to remote host
                 // interactions with the resource are enabled now
@@ -547,17 +548,17 @@ public class EsHTTPProxy {
 
                 int code = connectionWithFinalHost.getResponseCode();
                 if (code != 200) {
-                    InputStream errorDetails = "gzip".equalsIgnoreCase(contentEncoding) ?
-                        new GZIPInputStream(connectionWithFinalHost.getErrorStream()) :
-                        connectionWithFinalHost.getErrorStream();
-
-                    response.sendError(code,
-                        String.format(
-                            "Error is: %s.\nRequest:\n%s.\nError:\n%s.",
-                            connectionWithFinalHost.getResponseMessage(),
-                            requestBody,
-                            IOUtils.toString(errorDetails, StandardCharsets.UTF_8)
-                        ));
+                    String details = "";
+                    try (InputStream errorStream = connectionWithFinalHost.getErrorStream()) {
+                        if (errorStream != null) {
+                            try (InputStream decoded = decodeResponseStream(errorStream, contentEncoding)) {
+                                details = IOUtils.toString(decoded, StandardCharsets.UTF_8);
+                            }
+                        }
+                    }
+                    response.sendError(code, String.format(
+                        "Error is: %s.\nRequest:\n%s.\nError:\n%s.",
+                        connectionWithFinalHost.getResponseMessage(), requestBody, details));
                     return;
                 }
 
@@ -585,104 +586,130 @@ public class EsHTTPProxy {
                     return;
                 }
 
-                // copy headers from the remote server's response to the response to send to the client
-                copyHeadersFromConnectionToResponse(response, connectionWithFinalHost, proxyHeadersIgnoreList);
-
                 if (!contentType.split(";")[0].equals("application/json")) {
                     addPermissions = false;
                 }
 
-                final InputStream streamFromServer;
-                final OutputStream streamToClient;
-
-                if (contentEncoding == null || !addPermissions) {
-                    // A simple stream can do the job for data that is not in content encoded
-                    // but also for data content encoded with a known charset
-                    streamFromServer = connectionWithFinalHost.getInputStream();
-                    streamToClient = response.getOutputStream();
-                } else if ("gzip".equalsIgnoreCase(contentEncoding)) {
-                    // the charset is unknown and the data are compressed in gzip
-                    // we add the gzip wrapper to be able to read/write the stream content
-                    streamFromServer = new GZIPInputStream(connectionWithFinalHost.getInputStream());
-                    streamToClient = new GZIPOutputStream(response.getOutputStream());
-                } else if ("deflate".equalsIgnoreCase(contentEncoding)) {
-                    // same but with deflate
-                    streamFromServer = new DeflaterInputStream(connectionWithFinalHost.getInputStream());
-                    streamToClient = new DeflaterOutputStream(response.getOutputStream());
-                } else {
-                    throw new UnsupportedOperationException("Please handle the stream when it is encoded in " + contentEncoding);
+                // Complete enrichment and compression before publishing any success bytes.
+                // Disk buffering keeps heap use independent of the number of search hits.
+                responseFile = createResponseFile();
+                try (InputStream backendStream = connectionWithFinalHost.getInputStream();
+                     InputStream streamFromServer = decodeResponseStream(backendStream, contentEncoding);
+                     OutputStream fileStream = Files.newOutputStream(responseFile);
+                     OutputStream bufferedResponse = encodeResponseStream(fileStream, contentEncoding)) {
+                    processResponse(context, streamFromServer, bufferedResponse,
+                        endPoint, selectionBucket, addPermissions, relatedTypes);
                 }
-
-                try {
-                    processResponse(context, httpSession, streamFromServer, streamToClient, endPoint, selectionBucket, addPermissions, relatedTypes);
-                    streamToClient.flush();
-                } finally {
-                    IOUtils.closeQuietly(streamFromServer);
+                try (InputStream preparedResponse = Files.newInputStream(responseFile)) {
+                    copyHeadersFromConnectionToResponse(response, connectionWithFinalHost, proxyHeadersIgnoreList);
+                    OutputStream clientStream = response.getOutputStream();
+                    IOUtils.copyLarge(preparedResponse, clientStream);
+                    clientStream.flush();
                 }
-            } catch (Exception ex) {
-                LOGGER.error("Error processing request", ex);
             } finally {
                 connectionWithFinalHost.disconnect();
             }
-        } catch (IOException e) {
-            // connection problem with the host
-            LOGGER.error("Error processing request", e);
-
-            throw new Exception(
-                String.format("Failed to request Es at URL %s. " +
-                        "Check Es configuration.",
-                    sUrl),
-                e);
+        } catch (Exception ex) {
+            LOGGER.error("Error processing request", ex);
+            if (response.isCommitted()) {
+                throw ex;
+            }
+            // Remove partial output/backend headers, while retaining security and cookie headers.
+            response.reset();
+            for (Map.Entry<String, List<String>> header : originalHeaders.entrySet()) {
+                for (String value : header.getValue()) {
+                    response.addHeader(header.getKey(), value);
+                }
+            }
+            response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR, "Failed to process search response");
+        } finally {
+            if (responseFile != null) {
+                try {
+                    Files.deleteIfExists(responseFile);
+                } catch (IOException ex) {
+                    LOGGER.warn("Failed to delete buffered search response {}", responseFile, ex);
+                }
+            }
         }
     }
 
-    private void processResponse(ServiceContext context, HttpSession httpSession,
+    Path createResponseFile() throws IOException {
+        // Native temporary files have owner-only permissions on POSIX filesystems.
+        return Files.createTempFile("geonetwork-search-", ".json");
+    }
+
+    private InputStream decodeResponseStream(InputStream stream, String encoding) throws IOException {
+        if (encoding == null || "identity".equalsIgnoreCase(encoding)) {
+            return stream;
+        } else if ("gzip".equalsIgnoreCase(encoding)) {
+            return new GZIPInputStream(stream);
+        } else if ("deflate".equalsIgnoreCase(encoding)) {
+            return new InflaterInputStream(stream);
+        }
+        throw new IOException("Unsupported search response encoding: " + encoding);
+    }
+
+    private OutputStream encodeResponseStream(OutputStream stream, String encoding) throws IOException {
+        if (encoding == null || "identity".equalsIgnoreCase(encoding)) {
+            return stream;
+        } else if ("gzip".equalsIgnoreCase(encoding)) {
+            return new GZIPOutputStream(stream);
+        } else if ("deflate".equalsIgnoreCase(encoding)) {
+            return new DeflaterOutputStream(stream);
+        }
+        throw new IOException("Unsupported search response encoding: " + encoding);
+    }
+
+    private void processResponse(ServiceContext context,
                                  InputStream streamFromServer, OutputStream streamToClient,
                                  String endPoint,
                                  String bucket,
                                  boolean addPermissions,
                                  RelatedItemType[] relatedTypes) throws Exception {
-        JsonParser parser = JsonStreamUtils.jsonFactory.createParser(streamFromServer);
-        JsonGenerator generator = JsonStreamUtils.jsonFactory.createGenerator(streamToClient);
-        parser.nextToken();  //Go to the first token
+        try (JsonParser parser = JsonStreamUtils.jsonFactory.createParser(streamFromServer);
+             JsonGenerator generator = JsonStreamUtils.jsonFactory.createGenerator(streamToClient)) {
+            parser.nextToken();  //Go to the first token
 
-        final Set<String> selections = (addPermissions ?
-            SelectionManager.getManager(ApiUtils.getUserSession(httpSession)).getSelection(bucket) : new HashSet<>());
+            final Set<String> selections = (addPermissions ?
+                SelectionManager.getManager(context.getUserSession()).getSelection(bucket) : new HashSet<>());
 
-        // The editor groups of the user do not depend on the processed document:
-        // fetch them at most once per response
-        final UserEditorGroups editorGroups = new UserEditorGroups(context.getUserSession());
+            // The editor groups of the user do not depend on the processed document:
+            // fetch them at most once per response
+            final UserEditorGroups editorGroups = new UserEditorGroups(context.getUserSession());
 
-        if (endPoint.equals(SEARCH_ENDPOINT)) {
-            JsonStreamUtils.addInfoToDocs(parser, generator, doc -> {
-                if (addPermissions) {
-                    addUserInfo(doc, context);
-                    addSelectionInfo(doc, selections);
-                }
+            if (endPoint.equals(SEARCH_ENDPOINT)) {
+                JsonStreamUtils.addInfoToDocs(parser, generator, doc -> {
+                    if (addPermissions) {
+                        addUserInfo(doc, context);
+                        addSelectionInfo(doc, selections);
+                    }
 
-                if ((relatedTypes != null ) && (relatedTypes.length > 0)) {
-                    addRelatedTypes(doc, relatedTypes, context);
-                }
+                    if ((relatedTypes != null ) && (relatedTypes.length > 0)) {
+                        addRelatedTypes(doc, relatedTypes, context);
+                    }
 
-                processSourceNode(context, doc, editorGroups);
-            });
-        } else {
-            JsonStreamUtils.addInfoToDocsMSearch(parser, generator, doc -> {
-                if (addPermissions) {
-                    addUserInfo(doc, context);
-                    addSelectionInfo(doc, selections);
-                }
+                    processSourceNode(context, doc, editorGroups);
+                });
+            } else {
+                JsonStreamUtils.addInfoToDocsMSearch(parser, generator, doc -> {
+                    if (addPermissions) {
+                        addUserInfo(doc, context);
+                        addSelectionInfo(doc, selections);
+                    }
 
-                if ((relatedTypes != null ) && (relatedTypes.length > 0)) {
-                    addRelatedTypes(doc, relatedTypes, context);
-                }
+                    if ((relatedTypes != null ) && (relatedTypes.length > 0)) {
+                        addRelatedTypes(doc, relatedTypes, context);
+                    }
 
-                processSourceNode(context, doc, editorGroups);
-            });
+                    processSourceNode(context, doc, editorGroups);
+                });
+            }
+
+            // Consume the complete input, including compressed trailers, before delivering success.
+            if (parser.nextToken() != null) {
+                throw new IOException("Unexpected content after search response");
+            }
         }
-
-        generator.flush();
-        generator.close();
     }
 
     /**

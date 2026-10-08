@@ -26,40 +26,71 @@ package org.fao.geonet.api.es;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sun.net.httpserver.HttpServer;
 import jeeves.server.UserSession;
 import jeeves.server.context.ServiceContext;
+import jeeves.server.dispatchers.ServiceManager;
 import org.fao.geonet.ApplicationContextHolder;
 import org.fao.geonet.api.records.model.related.RelatedItemType;
+import org.fao.geonet.api.tools.i18n.LanguageUtils;
+import org.fao.geonet.index.es.EsRestClient;
+import org.fao.geonet.api.AllRequestsInterceptor;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.test.web.servlet.request.MockMvcRequestBuilders;
 import org.fao.geonet.constants.Geonet;
 import org.fao.geonet.domain.Profile;
 import org.fao.geonet.domain.ReservedOperation;
 import org.fao.geonet.kernel.SchemaManager;
+import org.fao.geonet.kernel.AccessManager;
+import org.fao.geonet.kernel.SelectionManager;
 import org.fao.geonet.kernel.schema.MetadataOperationFilterType;
 import org.fao.geonet.kernel.schema.MetadataSchema;
 import org.fao.geonet.kernel.schema.MetadataSchemaOperationFilter;
 import org.fao.geonet.repository.UserGroupRepository;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.mock.web.MockHttpSession;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 
 import javax.servlet.http.HttpSession;
+import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpServletResponse;
+import javax.servlet.ServletOutputStream;
+import javax.servlet.WriteListener;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Arrays;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
+import java.util.zip.InflaterInputStream;
+import java.util.zip.DeflaterOutputStream;
 
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
 public class EsHTTPProxyTest {
+
+    @Rule
+    public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Mock
     private ConfigurableApplicationContext applicationContext;
@@ -70,6 +101,9 @@ public class EsHTTPProxyTest {
     @Mock
     private SchemaManager schemaManager;
 
+    @Mock
+    private AccessManager accessManager;
+
     @InjectMocks
     private EsHTTPProxy esHTTPProxy = new EsHTTPProxy();
 
@@ -78,6 +112,419 @@ public class EsHTTPProxyTest {
         MockitoAnnotations.initMocks(this);
         ApplicationContextHolder.set(applicationContext);
         when(applicationContext.getBean(UserGroupRepository.class)).thenReturn(userGroupRepository);
+        when(applicationContext.getBean(AccessManager.class)).thenReturn(accessManager);
+    }
+
+    @Test
+    public void testPermissionEnrichmentWithoutCatalogSession() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        for (String endpoint : List.of("_search", "_msearch")) {
+            for (HttpSession httpSession : new HttpSession[]{null, new MockHttpSession()}) {
+                MockHttpServletRequest request = new MockHttpServletRequest();
+                request.setSession(httpSession);
+                ServiceContext context = new ServiceManager().createServiceContext("Api", "eng", request);
+                // Reproduce anonymous authentication without a full Spring Security filter chain.
+                UserSession anonymous = spy(context.getUserSession());
+                when(anonymous.isAuthenticated()).thenReturn(false);
+                context.setUserSession(anonymous);
+                JsonNode result = invokeProcessResponse(context, endpoint,
+                    searchResponse(endpoint, searchHit("uuid-1")), true);
+                JsonNode hit = responseHits(result, endpoint).get(0);
+                assertFalse(hit.path("selected").asBoolean(true));
+                assertFalse(hit.path("edit").asBoolean(true));
+                assertSourceNodeProcessed(hit.path("_source"));
+            }
+        }
+    }
+
+    @Test
+    public void testPermissionEnrichmentRetainsContextSelections() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        UserSession session = anonymousUserSession();
+        SelectionManager.getManager(session).getSelection("test").add("uuid-1");
+        for (String endpoint : List.of("_search", "_msearch")) {
+            JsonNode result = invokeProcessResponse(createServiceContext(session),
+                endpoint, searchResponse(endpoint, searchHit("uuid-1") + "," + searchHit("uuid-2")), true);
+            assertTrue(responseHits(result, endpoint).get(0).path("selected").asBoolean());
+            assertFalse(responseHits(result, endpoint).get(1).path("selected").asBoolean(true));
+        }
+    }
+
+    @Test
+    public void testAuthenticatedContextRetainsSelectionsAndPermissions() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        UserSession session = spy(new UserSession());
+        when(session.isAuthenticated()).thenReturn(true);
+        when(session.getProfile()).thenReturn(Profile.Administrator);
+        when(accessManager.isOwner(any(ServiceContext.class), any(org.fao.geonet.domain.MetadataSourceInfo.class)))
+            .thenReturn(true);
+        SelectionManager.getManager(session).getSelection("test").add("uuid-1");
+        for (String endpoint : List.of("_search", "_msearch")) {
+            JsonNode result = invokeProcessResponse(createServiceContext(session),
+                endpoint, searchResponse(endpoint, searchHit("uuid-1") + "," + searchHit("uuid-2")), true);
+            JsonNode hit = responseHits(result, endpoint).get(0);
+            assertTrue(hit.path("selected").asBoolean());
+            assertTrue(hit.path("edit").asBoolean());
+            assertTrue(hit.path("download").asBoolean());
+            assertEquals("secret", hit.path("_source").path("protectedField").asText());
+            assertFalse(hit.path("_source").has("op0"));
+            assertFalse(responseHits(result, endpoint).get(1).path("selected").asBoolean(true));
+        }
+    }
+
+    private String searchResponse(String endpoint, String hits) {
+        String response = "{\"hits\":{\"total\":{\"value\":1},\"hits\":[" + hits + "]}}";
+        return "_search".equals(endpoint) ? response : "{\"responses\":[" + response + "]}";
+    }
+
+    private JsonNode responseHits(JsonNode response, String endpoint) {
+        JsonNode search = "_search".equals(endpoint) ? response : response.path("responses").get(0);
+        return search.path("hits").path("hits");
+    }
+
+    @Test
+    public void testBufferedSearchRoundTripsSupportedEncodingsAndPermissionModes() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        for (String endpoint : List.of("_search", "_msearch")) {
+            for (String encoding : new String[]{null, "identity", "gzip", "deflate"}) {
+                for (boolean permissions : new boolean[]{true, false}) {
+                    TrackingResponse response = new TrackingResponse();
+                    invokeBufferedRequest(response, endpoint, "application/json", encoding, 200,
+                        encode(searchResponse(endpoint, searchHit("uuid-1")), encoding), permissions);
+                    assertEquals(200, response.getStatus());
+                    assertTrue(response.outputRequested);
+                    assertEquals(encoding, response.getHeader("Content-Encoding"));
+                    assertNull(response.getHeader("Content-Length"));
+                    JsonNode body = new ObjectMapper().readTree(decode(response.getContentAsByteArray(), encoding));
+                    JsonNode hit = responseHits(body, endpoint).get(0);
+                    assertSourceNodeProcessed(hit.path("_source"));
+                    if (permissions) {
+                        assertFalse(hit.path("selected").asBoolean(true));
+                        assertFalse(hit.path("edit").asBoolean(true));
+                    } else {
+                        assertFalse(hit.has("selected"));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testCrawlerMvcDispatchDoesNotCreateHttpSession() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        for (String endpoint : List.of("_search", "_msearch")) {
+            EsHTTPProxy proxy = spy(esHTTPProxy);
+            Path prepared = temporaryFolder.getRoot().toPath().resolve(endpoint + ".json");
+            doAnswer(invocation -> Files.createFile(prepared)).when(proxy).createResponseFile();
+            TrackingResponse response = new TrackingResponse();
+            invokeBackendRequest(proxy, response, endpoint, "application/json", "identity", 200,
+                encode(searchResponse(endpoint, searchHit("uuid-1")), "identity"), true, true);
+            assertFalse(Files.exists(prepared));
+        }
+    }
+
+    @Test
+    public void testBufferedTextPlainStillFiltersSourceFields() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        TrackingResponse response = new TrackingResponse();
+        invokeBufferedRequest(response, "_search", "text/plain", "gzip", 200,
+            encode(searchResponse("_search", searchHit("uuid-1")), "gzip"), true);
+        JsonNode body = new ObjectMapper().readTree(decode(response.getContentAsByteArray(), "gzip"));
+        JsonNode hit = responseHits(body, "_search").get(0);
+        assertSourceNodeProcessed(hit.path("_source"));
+        assertFalse("Non-JSON media type must not enable permission enrichment", hit.has("selected"));
+    }
+
+    @Test
+    public void testLateMalformedAndTrailingResponsesDoNotPublishSuccess() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        String largeHit = searchHit("uuid-1").replace("Title", "x".repeat(100_000));
+        String valid = searchResponse("_search", largeHit);
+        for (String malformed : List.of(valid.substring(0, valid.length() - 1), valid + "{}", valid + "garbage")) {
+            assertPreparationFailure(encode(malformed, "gzip"), "gzip");
+        }
+    }
+
+    @Test
+    public void testLateEnrichmentFailureDoesNotPublishSuccess() throws Exception {
+        mockSchemaWithAuthenticatedFilter();
+        when(schemaManager.getSchema("broken")).thenThrow(new IllegalStateException("synthetic failure"));
+        String largeHit = searchHit("uuid-1").replace("Title", "x".repeat(100_000));
+        String brokenHit = searchHit("uuid-2").replace("iso19139", "broken");
+        assertPreparationFailure(encode(searchResponse("_search", largeHit + "," + brokenHit), "identity"), "identity");
+    }
+
+    @Test
+    public void testCorruptCompressedTrailersAndUnsupportedEncodingDoNotPublishSuccess() throws Exception {
+        for (String encoding : List.of("gzip", "deflate")) {
+            byte[] corrupt = encode(searchResponse("_search", ""), encoding);
+            corrupt[corrupt.length - 1] ^= 1;
+            assertPreparationFailure(corrupt, encoding);
+            assertPreparationFailure(Arrays.copyOf(corrupt, corrupt.length - 5), encoding);
+        }
+        assertPreparationFailure(encode(searchResponse("_search", ""), "identity"), "br");
+    }
+
+    @Test
+    public void testOutputFinalizationFailurePropagates() throws Exception {
+        OutputStream output = new ByteArrayOutputStream() {
+            @Override
+            public void close() throws IOException {
+                throw new IOException("synthetic finalization failure");
+            }
+        };
+        Method method = EsHTTPProxy.class.getDeclaredMethod("processResponse", ServiceContext.class,
+            InputStream.class, OutputStream.class, String.class, String.class, boolean.class, RelatedItemType[].class);
+        method.setAccessible(true);
+        try {
+            method.invoke(esHTTPProxy, createServiceContext(anonymousUserSession()),
+                new ByteArrayInputStream(searchResponse("_search", "").getBytes(StandardCharsets.UTF_8)),
+                output, "_search", "test", true, null);
+            fail("Output finalization failure must reach the buffering error handler");
+        } catch (InvocationTargetException expected) {
+            assertTrue(expected.getCause() instanceof IOException);
+            assertEquals("synthetic finalization failure", expected.getCause().getMessage());
+        }
+    }
+
+    @Test
+    public void testTemporaryFileCreationAndWriteFailuresReturnServerError() throws Exception {
+        EsHTTPProxy proxy = spy(esHTTPProxy);
+        doThrow(new IOException("synthetic disk failure")).when(proxy).createResponseFile();
+        TrackingResponse response = new TrackingResponse();
+        invokeBackendRequest(proxy, response, "_search", "application/json", "identity", 200,
+            encode(searchResponse("_search", ""), "identity"), true);
+        assertServerErrorWithoutOutput(response);
+
+        // A directory cannot be opened as an output file. The failure path must remove it.
+        Path unwritable = temporaryFolder.newFolder().toPath();
+        doReturn(unwritable).when(proxy).createResponseFile();
+        response = new TrackingResponse();
+        invokeBackendRequest(proxy, response, "_search", "application/json", "identity", 200,
+            encode(searchResponse("_search", ""), "identity"), true);
+        assertServerErrorWithoutOutput(response);
+        assertFalse(Files.exists(unwritable));
+    }
+
+    @Test
+    public void testBackendErrorStatusIsPreserved() throws Exception {
+        for (String encoding : List.of("identity", "gzip", "deflate")) {
+            TrackingResponse response = new TrackingResponse();
+            invokeBufferedRequest(response, "_search", "application/json", encoding, 429,
+                encode("{\"error\":\"synthetic backend failure\"}", encoding), true);
+            assertEquals(429, response.getStatus());
+            assertTrue(response.getErrorMessage().contains("synthetic backend failure"));
+            assertFalse(response.outputRequested);
+        }
+        TrackingResponse response = new TrackingResponse();
+        invokeBufferedRequest(response, "_search", "application/json", "identity", 404, new byte[0], true);
+        assertEquals(404, response.getStatus());
+    }
+
+    @Test
+    public void testCleanupFailureDoesNotMaskPreparationFailure() throws Exception {
+        EsHTTPProxy proxy = spy(esHTTPProxy);
+        Path directory = temporaryFolder.newFolder().toPath();
+        Files.createFile(directory.resolve("prevents-deletion"));
+        doReturn(directory).when(proxy).createResponseFile();
+        TrackingResponse response = new TrackingResponse();
+        invokeBackendRequest(proxy, response, "_search", "application/json", "identity", 200,
+            encode(searchResponse("_search", ""), "identity"), true);
+        assertServerErrorWithoutOutput(response);
+    }
+
+    @Test
+    public void testClientWriteFailureBeforeCommitReturnsServerErrorAndRestoresHeaders() throws Exception {
+        TrackingResponse response = new TrackingResponse();
+        response.failWrites = true;
+        response.addHeader("Set-Cookie", "first=synthetic");
+        response.addHeader("Set-Cookie", "second=synthetic");
+        response.addHeader("X-Content-Type-Options", "nosniff");
+        invokeBufferedRequest(response, "_search", "application/json", "gzip", 200,
+            encode(searchResponse("_search", ""), "gzip"), true);
+        assertEquals(500, response.getStatus());
+        assertNull(response.getHeader("Content-Encoding"));
+        assertEquals(List.of("first=synthetic", "second=synthetic"), new java.util.ArrayList<>(response.getHeaders("Set-Cookie")));
+        assertEquals("nosniff", response.getHeader("X-Content-Type-Options"));
+    }
+
+    @Test
+    public void testClientWriteFailureAfterCommitPropagates() throws Exception {
+        TrackingResponse response = new TrackingResponse();
+        response.failWrites = true;
+        response.commitOnWrite = true;
+        try {
+            invokeBufferedRequest(response, "_search", "application/json", "identity", 200,
+                encode(searchResponse("_search", ""), "identity"), true);
+            fail("Committed delivery failure must propagate");
+        } catch (IOException expected) {
+            assertEquals("synthetic client disconnect", expected.getMessage());
+        }
+        assertTrue(response.isCommitted());
+        assertNull(response.getErrorMessage());
+    }
+
+    private void assertPreparationFailure(byte[] body, String encoding) throws Exception {
+        TrackingResponse response = new TrackingResponse();
+        response.addHeader("X-Content-Type-Options", "nosniff");
+        response.addHeader("Set-Cookie", "synthetic=value");
+        invokeBufferedRequest(response, "_search", "application/json", encoding, 200, body, true);
+        assertServerErrorWithoutOutput(response);
+        assertEquals("nosniff", response.getHeader("X-Content-Type-Options"));
+        assertEquals("synthetic=value", response.getHeader("Set-Cookie"));
+        assertNull(response.getHeader("Content-Encoding"));
+    }
+
+    private void assertServerErrorWithoutOutput(TrackingResponse response) {
+        assertEquals(500, response.getStatus());
+        assertEquals("Failed to process search response", response.getErrorMessage());
+        assertFalse("Preparation must finish before acquiring client output", response.outputRequested);
+        assertEquals(0, response.getContentAsByteArray().length);
+    }
+
+    private void invokeBufferedRequest(TrackingResponse response, String endpoint, String contentType,
+                                       String encoding, int status, byte[] body, boolean permissions) throws Exception {
+        EsHTTPProxy proxy = spy(esHTTPProxy);
+        Path prepared = temporaryFolder.getRoot().toPath().resolve(java.util.UUID.randomUUID() + ".json");
+        doAnswer(invocation -> Files.createFile(prepared)).when(proxy).createResponseFile();
+        try {
+            invokeBackendRequest(proxy, response, endpoint, contentType, encoding, status, body, permissions);
+        } finally {
+            assertFalse("Buffered response must be deleted after success or failure", Files.exists(prepared));
+        }
+    }
+
+    private void invokeBackendRequest(EsHTTPProxy proxy, TrackingResponse response, String endpoint,
+                                      String contentType, String encoding, int status,
+                                      byte[] body, boolean permissions) throws Exception {
+        invokeBackendRequest(proxy, response, endpoint, contentType, encoding, status, body, permissions, false);
+    }
+
+    private void invokeBackendRequest(EsHTTPProxy proxy, TrackingResponse response, String endpoint,
+                                      String contentType, String encoding, int status,
+                                      byte[] body, boolean permissions, boolean mvc) throws Exception {
+        HttpServer backend = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        backend.createContext("/", exchange -> {
+            try (InputStream requestBody = exchange.getRequestBody()) {
+                requestBody.readAllBytes();
+            }
+            exchange.getResponseHeaders().set("Content-Type", contentType);
+            if (encoding != null) {
+                exchange.getResponseHeaders().set("Content-Encoding", encoding);
+            }
+            exchange.sendResponseHeaders(status, body.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(body);
+            } finally {
+                exchange.close();
+            }
+        });
+        backend.start();
+        try {
+            java.lang.reflect.Field headers = EsHTTPProxy.class.getDeclaredField("proxyHeadersAllowedList");
+            headers.setAccessible(true);
+            headers.set(proxy, new String[]{"Content-Type", "Content-Encoding"});
+            MockHttpServletRequest request = new MockHttpServletRequest("POST", "/search/records/" + endpoint);
+            String backendUrl = "http://127.0.0.1:" + backend.getAddress().getPort();
+            if (mvc) {
+                EsRestClient client = mock(EsRestClient.class);
+                when(client.getServerUrl()).thenReturn(backendUrl);
+                java.lang.reflect.Field clientField = EsHTTPProxy.class.getDeclaredField("client");
+                clientField.setAccessible(true);
+                clientField.set(proxy, client);
+                java.lang.reflect.Field indexField = EsHTTPProxy.class.getDeclaredField("defaultIndex");
+                indexField.setAccessible(true);
+                indexField.set(proxy, "gn-records");
+                LanguageUtils languages = mock(LanguageUtils.class);
+                when(languages.getIso3langCode(any())).thenReturn("eng");
+                when(applicationContext.getBean(LanguageUtils.class)).thenReturn(languages);
+                ServiceManager manager = mock(ServiceManager.class);
+                ServiceContext anonymousContext = createServiceContext(anonymousUserSession());
+                when(manager.createServiceContext(anyString(), anyString(), any(HttpServletRequest.class)))
+                    .thenReturn(anonymousContext);
+                when(applicationContext.getBean(ServiceManager.class)).thenReturn(manager);
+                // Dispatch tests exercise session argument resolution, not the separately tested ACL builder.
+                doReturn("{\"query_string\":{\"query\":\"op0:1\"}}")
+                    .when(proxy).buildQueryFilter(any(ServiceContext.class), anyString(), anyBoolean());
+                AllRequestsInterceptor interceptor = new AllRequestsInterceptor();
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(interceptor, "initBotRegexpFilter");
+                String query = "{\"query\":{\"match_all\":{}}}";
+                org.springframework.test.web.servlet.MvcResult result = MockMvcBuilders.standaloneSetup(proxy)
+                    .addInterceptors(interceptor).build().perform(MockMvcRequestBuilders
+                        .post("/srv/api/search/records/" + endpoint)
+                        .header("User-Agent", "NGR-regression-crawler")
+                        .contentType("_msearch".equals(endpoint) ? "application/x-ndjson" : "application/json")
+                        .content("_msearch".equals(endpoint) ? "{}\n" + query + "\n" : query))
+                    .andReturn();
+                assertEquals(200, result.getResponse().getStatus());
+                assertNull("Spring MVC must not create a crawler session", result.getRequest().getSession(false));
+                JsonNode json = new ObjectMapper().readTree(result.getResponse().getContentAsByteArray());
+                JsonNode hit = responseHits(json, endpoint).get(0);
+                assertSourceNodeProcessed(hit.path("_source"));
+                assertFalse(hit.path("selected").asBoolean(true));
+                return;
+            }
+            Method method = EsHTTPProxy.class.getDeclaredMethod("handleRequest", ServiceContext.class,
+                HttpServletRequest.class, HttpServletResponse.class, String.class,
+                String.class, String.class, boolean.class, String.class, RelatedItemType[].class);
+            method.setAccessible(true);
+            try {
+                method.invoke(proxy, createServiceContext(anonymousUserSession()), request, response,
+                    backendUrl + "/", endpoint,
+                    "{}", permissions, "test", null);
+            } catch (InvocationTargetException ex) {
+                throw (Exception) ex.getCause();
+            }
+            assertNull("Response enrichment must not create an HTTP session", request.getSession(false));
+        } finally {
+            backend.stop(0);
+        }
+    }
+
+    private byte[] encode(String content, String encoding) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (OutputStream output = "gzip".equals(encoding) ? new GZIPOutputStream(bytes)
+            : "deflate".equals(encoding) ? new DeflaterOutputStream(bytes) : bytes) {
+            output.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        return bytes.toByteArray();
+    }
+
+    private byte[] decode(byte[] content, String encoding) throws IOException {
+        InputStream bytes = new ByteArrayInputStream(content);
+        try (InputStream input = "gzip".equals(encoding) ? new GZIPInputStream(bytes)
+            : "deflate".equals(encoding) ? new InflaterInputStream(bytes) : bytes) {
+            return input.readAllBytes();
+        }
+    }
+
+    private static class TrackingResponse extends MockHttpServletResponse {
+        boolean outputRequested;
+        boolean failWrites;
+        boolean commitOnWrite;
+
+        @Override
+        public ServletOutputStream getOutputStream() {
+            outputRequested = true;
+            if (!failWrites) {
+                return super.getOutputStream();
+            }
+            return new ServletOutputStream() {
+                @Override
+                public void write(int value) throws IOException {
+                    if (commitOnWrite) {
+                        setCommitted(true);
+                    }
+                    throw new IOException("synthetic client disconnect");
+                }
+
+                @Override
+                public boolean isReady() { return true; }
+
+                @Override
+                public void setWriteListener(WriteListener listener) { }
+            };
+        }
     }
 
     @Test
@@ -542,15 +989,20 @@ public class EsHTTPProxyTest {
     }
 
     private JsonNode invokeProcessResponse(ServiceContext context, String endPoint, String esResponse) throws Exception {
+        return invokeProcessResponse(context, endPoint, esResponse, false);
+    }
+
+    private JsonNode invokeProcessResponse(ServiceContext context, String endPoint,
+                                           String esResponse, boolean addPermissions) throws Exception {
         Method method = EsHTTPProxy.class.getDeclaredMethod("processResponse",
-            ServiceContext.class, HttpSession.class, InputStream.class, OutputStream.class,
+            ServiceContext.class, InputStream.class, OutputStream.class,
             String.class, String.class, boolean.class, RelatedItemType[].class);
         method.setAccessible(true);
 
         InputStream streamFromServer = new ByteArrayInputStream(esResponse.getBytes(StandardCharsets.UTF_8));
         ByteArrayOutputStream streamToClient = new ByteArrayOutputStream();
 
-        method.invoke(esHTTPProxy, context, null, streamFromServer, streamToClient, endPoint, null, false, null);
+        method.invoke(esHTTPProxy, context, streamFromServer, streamToClient, endPoint, "test", addPermissions, null);
 
         return new ObjectMapper().readTree(streamToClient.toString(StandardCharsets.UTF_8.name()));
     }
