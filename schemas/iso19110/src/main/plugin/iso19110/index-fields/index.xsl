@@ -100,7 +100,7 @@
           "typeName" : "<xsl:value-of select="util:escapeForJson(gfc:FC_FeatureType/gfc:typeName/*/text())"/>",
           "definition" :"<xsl:value-of select="util:escapeForJson(gfc:FC_FeatureType/gfc:definition/*/text())"/>",
           "code" :"<xsl:value-of select="util:escapeForJson(gfc:FC_FeatureType/gfc:code/*/text())"/>",
-          "isAbstract" :"<xsl:value-of select="gfc:FC_FeatureType/gfc:isAbstract/*/text()"/>",
+          "isAbstract" :"<xsl:value-of select="util:escapeForJson(gfc:FC_FeatureType/gfc:isAbstract/*/text())"/>",
           "aliases" : [
           <xsl:for-each select="gfc:FC_FeatureType/gfc:aliases[string(*/text())]">
             "<xsl:value-of select="util:escapeForJson(*/text())"/>"<xsl:if test="position() != last()">,</xsl:if>
@@ -119,15 +119,15 @@
               {"name": "<xsl:value-of select="util:escapeForJson(*/gfc:memberName/*/text())"/>",
               "definition": "<xsl:value-of select="util:escapeForJson(*/gfc:definition/*/text())"/>",
               "code": "<xsl:value-of select="util:escapeForJson(*/gfc:code/*/text())"/>",
-              "link": "<xsl:value-of select="*/gfc:code/*/@xlink:href"/>",
-              "type": "<xsl:value-of select="*/gfc:valueType/gco:TypeName/gco:aName/*/text()"/>"
+              "link": "<xsl:value-of select="util:escapeForJson(*/gfc:code/*/@xlink:href)"/>",
+              "type": "<xsl:value-of select="util:escapeForJson(*/gfc:valueType/gco:TypeName/gco:aName/*/text())"/>"
               <xsl:if test="*/gfc:cardinality">
                 <xsl:variable name="cardinalityValue">
                   <xsl:for-each select="*/gfc:cardinality/*/gco:range">
                     <xsl:value-of select="concat(*/gco:lower/*/text(), '..', */gco:upper/*/text())"/><xsl:if test="position() != last()">, </xsl:if>
                   </xsl:for-each>
                 </xsl:variable>
-                ,"cardinality": "<xsl:value-of select="$cardinalityValue"/>"
+                ,"cardinality": "<xsl:value-of select="util:escapeForJson(string($cardinalityValue))"/>"
               </xsl:if>
               <xsl:variable name="codeList"
                             select="*/gfc:listedValue[normalize-space(*) != '']"/>
