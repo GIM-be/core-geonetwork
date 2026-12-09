@@ -221,7 +221,7 @@ public class ValidateApi {
                                 restructureReportToHavePatternRuleHierarchy(schemaTronReport);
                                 report.addAllReportsMatchingRequirement(record, schemaTronReport, SchematronRequirement.REPORT_ONLY);
                                 report.addAllReportsMatchingRequirement(record, schemaTronReport, SchematronRequirement.REQUIRED);
-                                if (!report.getMetadataErrors().containsKey(record.getId())) {
+                                if (!report.getValidationErrors().containsKey(record.getId())) {
                                     report.addValidMetadata(record);
                                     new RecordValidationTriggeredEvent(record.getId(), ApiUtils.getUserSession(request.getSession()).getUserIdAsInt(), "1").publish(applicationContext);
                                 } else {
