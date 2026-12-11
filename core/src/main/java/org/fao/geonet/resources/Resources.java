@@ -338,10 +338,13 @@ public abstract class Resources {
     public Set<Path> listFiles(ServiceContext context, String logosDir,
                                       DirectoryStream.Filter<Path> iconFilter) {
         Path dir = locateResourcesDir(context).resolve("images").resolve(logosDir);
+        return listFiles(dir, iconFilter);
+    }
+
+    /** List a directory located by this resource store. */
+    public Set<Path> listFiles(Path dir, DirectoryStream.Filter<Path> filter) {
         HashSet<Path> result = new HashSet<>();
-
-        addFiles(iconFilter, dir, result);
-
+        addFiles(filter, dir, result);
         return result;
     }
 

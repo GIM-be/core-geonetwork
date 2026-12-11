@@ -505,7 +505,7 @@ public class Geonetwork implements ApplicationHandler {
     private void createSiteLogo(String nodeUuid, ServiceContext context, SourceRepository sourceRepository) {
         try {
             final Resources resources = context.getBean(Resources.class);
-            String logoFile = resources.listFiles(context, "logos",
+            String logoFile = resources.listFiles(resources.locateLogosDir(context),
                     logo -> logo.getFileName().toString().startsWith(nodeUuid + "."))
                 .stream()
                 .map(logo -> logo.getFileName().toString())

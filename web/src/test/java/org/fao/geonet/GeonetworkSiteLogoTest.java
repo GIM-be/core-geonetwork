@@ -35,8 +35,8 @@ import java.lang.reflect.Proxy;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashSet;
 import java.util.Map;
-import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
@@ -45,13 +45,21 @@ public class GeonetworkSiteLogoTest {
     @Test
     public void preservesAnExistingLogoFromTheConfiguredResourceStore() {
         final String nodeUuid = "node-id";
-        final Path logo = Paths.get("virtual", "logos", nodeUuid + ".svg");
+        final Path logosDir = Paths.get("object-store", "images", "logos");
+        final Path logo = logosDir.resolve(nodeUuid + ".svg");
         final FileResources resources = new FileResources() {
             @Override
-            public Set<Path> listFiles(ServiceContext context, String directory, DirectoryStream.Filter<Path> filter) {
-                assertEquals("logos", directory);
+            public Path locateLogosDir(ServiceContext context) {
+                return logosDir;
+            }
+
+            @Override
+            protected void addFiles(DirectoryStream.Filter<Path> filter, Path directory, HashSet<Path> result) {
+                assertEquals(logosDir, directory);
                 try {
-                    return filter.accept(logo) ? Set.of(logo) : Set.of();
+                    if (filter.accept(logo)) {
+                        result.add(logo);
+                    }
                 } catch (IOException e) {
                     throw new AssertionError(e);
                 }
