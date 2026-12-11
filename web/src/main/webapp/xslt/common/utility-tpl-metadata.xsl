@@ -156,7 +156,7 @@
                 <xsl:value-of select="(preceding-sibling::svrl:active-pattern[1]/attribute::*[name() = concat('name_', $lang2chars)][normalize-space() != ''],
                                        preceding-sibling::svrl:active-pattern[1]/@name_en[normalize-space() != ''],
                                        preceding-sibling::svrl:active-pattern[1]/@name)[1]"/> :
-                <xsl:copy-of select="svrl:text/*"/>
+                <xsl:copy-of select="svrl:text/node()"/>
               </error>
             </xsl:for-each>
           </xsl:if>
@@ -185,7 +185,7 @@
                 <xsl:value-of select="(preceding-sibling::svrl:active-pattern[1]/attribute::*[name() = concat('name_', $lang2chars)][normalize-space() != ''],
                                        preceding-sibling::svrl:active-pattern[1]/@name_en[normalize-space() != ''],
                                        preceding-sibling::svrl:active-pattern[1]/@name)[1]"/> :
-                <xsl:copy-of select="svrl:text/*"/>
+                <xsl:copy-of select="svrl:text/node()"/>
               </error>
             </xsl:for-each>
           </xsl:if>
