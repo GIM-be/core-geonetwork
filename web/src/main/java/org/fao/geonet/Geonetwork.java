@@ -82,7 +82,6 @@ import javax.servlet.ServletContext;
 import javax.sql.DataSource;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -506,14 +505,13 @@ public class Geonetwork implements ApplicationHandler {
     private void createSiteLogo(String nodeUuid, ServiceContext context, SourceRepository sourceRepository) {
         try {
             final Resources resources = context.getBean(Resources.class);
-            Path logosDir = resources.locateLogosDir(context);
-            String logoFile = null;
-            try (DirectoryStream<Path> logos = Files.newDirectoryStream(logosDir, nodeUuid + ".*")) {
-                for (Path logo : logos) {
-                    logoFile = logo.getFileName().toString();
-                    break;
-                }
-            }
+            String logoFile = resources.listFiles(context, "logos",
+                    logo -> logo.getFileName().toString().startsWith(nodeUuid + "."))
+                .stream()
+                .map(logo -> logo.getFileName().toString())
+                .sorted()
+                .findFirst()
+                .orElse(null);
             if (StringUtils.isBlank(logoFile)) {
                 logoFile = resources.copyLogo(context, "images" + File.separator + "harvesting" + File.separator + DEFAULT_LOGO, nodeUuid);
             }
