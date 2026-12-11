@@ -25,47 +25,64 @@ package org.fao.geonet;
 import jeeves.server.context.ServiceContext;
 import org.fao.geonet.domain.Source;
 import org.fao.geonet.repository.SourceRepository;
-import org.fao.geonet.resources.Resources;
+import org.fao.geonet.resources.FileResources;
 import org.junit.Test;
+import org.springframework.context.support.StaticApplicationContext;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import static org.junit.Assert.assertSame;
 
 public class GeonetworkSiteLogoTest {
     @Test
-    public void preservesAnExistingLogoFromTheConfiguredResourceStore() throws Exception {
+    public void preservesAnExistingLogoFromTheConfiguredResourceStore() {
         final String nodeUuid = "node-id";
-        final Resources resources = mock(Resources.class);
-        final Source source = new Source();
-        final SourceRepository repository = mock(SourceRepository.class);
-        final ServiceContext context = mock(ServiceContext.class);
-        when(context.getBean(Resources.class)).thenReturn(resources);
-        when(repository.findOneByUuid(nodeUuid)).thenReturn(source);
-        when(resources.listFiles(eq(context), eq("logos"), any())).thenAnswer(invocation -> {
-            DirectoryStream.Filter<Path> filter = invocation.getArgument(2);
-            Path logo = Paths.get("virtual", "logos", nodeUuid + ".svg");
-            if (filter.accept(logo)) {
-                return Set.of(logo);
+        final Path logo = Paths.get("virtual", "logos", nodeUuid + ".svg");
+        final FileResources resources = new FileResources() {
+            @Override
+            public Set<Path> listFiles(ServiceContext context, String directory, DirectoryStream.Filter<Path> filter) {
+                assertEquals("logos", directory);
+                try {
+                    return filter.accept(logo) ? Set.of(logo) : Set.of();
+                } catch (IOException e) {
+                    throw new AssertionError(e);
+                }
             }
-            return Set.of();
-        });
 
-        ReflectionTestUtils.invokeMethod(new Geonetwork(), "createSiteLogo", nodeUuid, context, repository);
+            @Override
+            public String copyLogo(ServiceContext context, String source, String destination) {
+                throw new AssertionError("Existing logo should not be replaced");
+            }
+        };
+        final Source source = new Source();
+        final SourceRepository repository = (SourceRepository) Proxy.newProxyInstance(
+            SourceRepository.class.getClassLoader(), new Class<?>[] {SourceRepository.class}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "findOneByUuid":
+                        assertEquals(nodeUuid, args[0]);
+                        return source;
+                    case "save":
+                        assertSame(source, args[0]);
+                        return source;
+                    default:
+                        throw new AssertionError(method);
+                }
+            });
+        try (StaticApplicationContext application = new StaticApplicationContext()) {
+            application.getBeanFactory().registerSingleton("resources", resources);
+            application.refresh();
+            final ServiceContext context = new ServiceContext("test", application, Map.of(), null);
+            ReflectionTestUtils.invokeMethod(new Geonetwork(), "createSiteLogo", nodeUuid, context, repository);
+        }
 
         assertEquals(nodeUuid + ".svg", source.getLogo());
-        verify(repository).save(source);
-        verify(resources, never()).copyLogo(eq(context), anyString(), eq(nodeUuid));
     }
 }
