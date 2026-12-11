@@ -341,11 +341,15 @@
             </xsl:for-each-group>
           </xsl:if>
 
-          <xsl:for-each select="gmd:identifier/*[string(gmd:code/*)]">
+          <xsl:for-each select="gmd:identifier/*[normalize-space(((gmd:code/gco:CharacterString|gmd:code/gmx:Anchor|gmd:code/gmd:PT_FreeText/*/gmd:LocalisedCharacterString)/text())[1]) != '']">
+            <xsl:variable name="code"
+                          select="normalize-space(((gmd:code/gco:CharacterString|gmd:code/gmx:Anchor|gmd:code/gmd:PT_FreeText/*/gmd:LocalisedCharacterString)/text())[1])"/>
+            <xsl:variable name="codeSpace"
+                          select="normalize-space(((gmd:codeSpace/gco:CharacterString|gmd:codeSpace/gmx:Anchor)/text())[1])"/>
             <resourceIdentifier type="object">{
-              "code": "<xsl:value-of select="util:escapeForJson(gmd:code/(gco:CharacterString|gmx:Anchor))"/>",
-              "codeSpace": "<xsl:value-of select="gmd:codeSpace/(gco:CharacterString|gmx:Anchor)"/>",
-              "link": "<xsl:value-of select="gmd:code/gmx:Anchor/@xlink:href"/>"
+              "code": "<xsl:value-of select="util:escapeForJson($code)"/>",
+              "codeSpace": "<xsl:value-of select="util:escapeForJson($codeSpace)"/>",
+              "link": "<xsl:value-of select="util:escapeForJson(string((gmd:code/gmx:Anchor/@xlink:href)[1]))"/>"
               }</resourceIdentifier>
           </xsl:for-each>
 
