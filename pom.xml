@@ -1609,9 +1609,9 @@
     <db.password>#{systemEnvironment['GEONETWORK_DB_PASSWORD']?:'www-data'}</db.password>
     <db.connectionProperties>#{systemEnvironment['GEONETWORK_DB_CONNECTION_PROPERTIES']}</db.connectionProperties>
 
-    <db.pool.maxActive>30</db.pool.maxActive>
-    <db.pool.maxIdle>10</db.pool.maxIdle>
-    <db.pool.initialSize>10</db.pool.initialSize>
+    <db.pool.maxActive>#{systemEnvironment['GEONETWORK_DB_MAX_ACTIVE']?:30}</db.pool.maxActive>
+    <db.pool.maxIdle>#{systemEnvironment['GEONETWORK_DB_MAX_IDLE']?:10}</db.pool.maxIdle>
+    <db.pool.initialSize>#{systemEnvironment['GEONETWORK_DB_INITIAL_SIZE']?:10}</db.pool.initialSize>
 
     <!-- Default catalog language when accessing the home page
     ie. http://localhost:8080/geonetwork. -->
