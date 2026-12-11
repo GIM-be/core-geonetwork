@@ -138,8 +138,15 @@
                                else cit:contactInfo"/>
 
       <!-- Priority on the individual email and fallback on org email-->
-      <xsl:for-each select="(cit:contactInfo/*/cit:address/*/cit:electronicMailAddress, $organisation/cit:contactInfo/*/cit:address/*/cit:electronicMailAddress)[1]">
-        <vcard:hasEmail rdf:resource="mailto:{*/text()}"/>
+      <xsl:for-each select="(cit:contactInfo/*/cit:address/*/cit:electronicMailAddress/*[normalize-space(.) != ''],
+                              $organisation/cit:contactInfo/*/cit:address/*/cit:electronicMailAddress/*[normalize-space(.) != ''])[1]">
+        <vcard:hasEmail rdf:resource="mailto:{normalize-space(.)}"/>
+      </xsl:for-each>
+
+      <!-- Priority on the individual contact URL and fallback on the organisation URL. -->
+      <xsl:for-each select="(cit:contactInfo/*/cit:onlineResource/*/cit:linkage/*[matches(normalize-space(.), '^https?://[^\s]+$', 'i')],
+                              $organisation/cit:contactInfo/*/cit:onlineResource/*/cit:linkage/*[matches(normalize-space(.), '^https?://[^\s]+$', 'i')])[1]">
+        <vcard:hasURL rdf:resource="{normalize-space(.)}"/>
       </xsl:for-each>
 
       <xsl:for-each select="$contactInfo/*/cit:address">
