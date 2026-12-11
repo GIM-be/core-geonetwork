@@ -9,6 +9,8 @@
 
 package org.fao.geonet.web;
 
+import jeeves.config.springutil.JeevesDispatcherServlet;
+import org.fao.geonet.ApplicationContextHolder;
 import org.fao.geonet.NodeInfo;
 import org.fao.geonet.api.exception.ResourceNotFoundException;
 import org.fao.geonet.domain.Source;
@@ -16,8 +18,11 @@ import org.fao.geonet.domain.SourceType;
 import org.fao.geonet.repository.SourceRepository;
 import org.junit.Before;
 import org.junit.Test;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.context.support.StaticApplicationContext;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.ModelAndView;
 
 import java.net.URI;
@@ -155,9 +160,32 @@ public class LocaleRedirectsTest {
     @Test
     public void loginPreservesQueryValues() throws Exception {
         request.addParameter("uuid", "{example}");
-        URI location = render(controller.login(request, "dut", "srv", null, null));
-        assertEquals("/geonetwork/srv/dut/catalog.signin", location.getPath());
+        URI location = render(controller.login(request, "dut", "test-portal", null, null));
+        assertEquals("/geonetwork/test-portal/dut/catalog.signin", location.getPath());
         assertEquals(Collections.singletonList("{example}"), query(location).get("uuid"));
+    }
+
+    @Test
+    public void bareLegacyLoginUsesDefaultPortal() throws Exception {
+        ConfigurableApplicationContext previousContext = ApplicationContextHolder.get();
+        try (StaticApplicationContext context = new StaticApplicationContext()) {
+            NodeInfo dispatchedNode = new NodeInfo();
+            context.getBeanFactory().registerSingleton("nodeInfo", dispatchedNode);
+            context.refresh();
+            ApplicationContextHolder.set(context);
+
+            request.setRequestURI("/geonetwork/login.jsp");
+            request.setPathInfo("/login.jsp");
+            request.addParameter("uuid", "{example}");
+            ReflectionTestUtils.invokeMethod(new JeevesDispatcherServlet(), "setNodeId", request);
+            controller.currentNode = dispatchedNode;
+
+            URI location = render(controller.login(request, "dut", null, null, null));
+            assertEquals("/geonetwork/srv/dut/catalog.signin", location.getPath());
+            assertEquals(Collections.singletonList("{example}"), query(location).get("uuid"));
+        } finally {
+            ApplicationContextHolder.set(previousContext);
+        }
     }
 
     @Test

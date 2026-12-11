@@ -52,6 +52,7 @@ public class NodeInfo implements Serializable {
             .add("xml")
             .add("xsl")
             .add("xslt")
+            .add("login.jsp")
             .add("accessDenied.jsp")
             .add("service-not-allowed")
             .build();
